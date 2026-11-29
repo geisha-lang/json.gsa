@@ -1,0 +1,457 @@
+/// Pure-Geisha RFC 8259 JSON parser and serializer (`json`), built on `parsec` and `std.codec`.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufToString}
+use std.str.{intToStr, i64ToStr, floatToStr, parseFloat}
+use std.list.listRev
+use std.char.isDigitByte
+use std.codec.{
+    Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj,
+    DecodeErr, makeErr, Decoder, run, Encode, encode
+}
+use parsec.{
+    ByteCursor, ByteParser, ParseFail, ParseError,
+    parse as parsecParse, parseNamed as parsecParseNamed, formatParseError,
+    byteSrc, byteLen, bytePos, byteSetPos, bytePeek, byteFail, byteFailAt,
+    eatSymbol, expectSymbol, commit, eof,
+    skipSpaces, lex, floatLit, quotedString
+}
+
+verified def isNonFiniteFloat(f: Float): Bool = {
+    let bits = floatToBits64(f);
+    let expMask = (intToI64(2047)) << 52;
+    (bits & expMask) == expMask
+}
+
+verified def scanDigitsEnd(src: String, len: Int, start: Int): Int
+    requires 0 <= start && len <= strLen(src)
+    ensures res -> start <= res && (start <= len ==> res <= len)
+=
+    if (start >= len) start
+    else {
+        let posCell = cellNew(start);
+        let resCell = cellNew(len);
+        while (cellGet(posCell) < len)
+            invariant {
+                let p = cellGet(posCell);
+                let r = cellGet(resCell);
+                start <= p && p <= len && start <= r && r <= len
+            }
+            decreases len - cellGet(posCell)
+        {
+            let p = cellGet(posCell);
+            if (isDigitByte(strByteAt(src, p))) {
+                cellSet(posCell, p + 1)
+            } else {
+                cellSet(resCell, p);
+                cellSet(posCell, len)
+            }
+        };
+        cellGet(resCell)
+    }
+
+verified def scanBoundedI64Loop(src: String, len: Int, limit: Int64, start: Int): (Int, Int64, Bool)
+    requires 0 <= start && len <= strLen(src)
+    ensures res -> {
+        let (endIdx, _, _) = res;
+        start <= endIdx && (start <= len ==> endIdx <= len)
+    }
+=
+    if (start >= len) (start, intToI64(0), false)
+    else {
+        let posCell = cellNew(start);
+        let accCell = cellNew(intToI64(0));
+        let ovCell = cellNew(false);
+        let resCell = cellNew(len);
+        let maxDiv = limit / intToI64(10);
+        let maxMod = limit % intToI64(10);
+        while (cellGet(posCell) < len)
+            invariant {
+                let p = cellGet(posCell);
+                let r = cellGet(resCell);
+                start <= p && p <= len && start <= r && r <= len
+            }
+            decreases len - cellGet(posCell)
+        {
+            let p = cellGet(posCell);
+            let b = strByteAt(src, p);
+            if (b >= 48 && b <= 57) {
+                let d = intToI64(b - 48);
+                let cur = cellGet(accCell);
+                if (cur > maxDiv || (cur == maxDiv && d > maxMod)) {
+                    cellSet(ovCell, true);
+                    cellSet(resCell, p);
+                    cellSet(posCell, len)
+                } else {
+                    cellSet(accCell, cur * intToI64(10) + d);
+                    cellSet(posCell, p + 1)
+                }
+            } else {
+                cellSet(resCell, p);
+                cellSet(posCell, len)
+            }
+        };
+        (cellGet(resCell), cellGet(accCell), cellGet(ovCell))
+    }
+
+def parseJsonNumber(s: ByteCursor): Result Value ParseFail = {
+    let src = byteSrc(s);
+    let len = byteLen(s);
+    let start = bytePos(s);
+    if (start < 0 || start >= len) {
+        byteFail(s, "JSON number")
+    } else {
+        let neg = strByteAt(src, start) == 45;
+        let dStart = if (neg) start + 1 else start;
+        if (dStart >= len || !isDigitByte(strByteAt(src, dStart))) {
+            byteFailAt(s, start, "JSON number")
+        } else if (strByteAt(src, dStart) == 48 && dStart + 1 < len && isDigitByte(strByteAt(src, dStart + 1))) {
+            byteFailAt(s, start, "JSON number without leading zero")
+        } else {
+            let maxI64 = (intToI64(2147483647) << 32) | ((intToI64(65535) << 16) | intToI64(65535));
+            let (iEnd, mag, overflow) = scanBoundedI64Loop(src, len, maxI64, dStart);
+            let dEnd = if (overflow) scanDigitsEnd(src, len, iEnd) else iEnd;
+            let isFloat = dEnd < len && (strByteAt(src, dEnd) == 46 || strByteAt(src, dEnd) == 101 || strByteAt(src, dEnd) == 69);
+            if (isFloat) {
+                let f = floatLit(s)?;
+                if (isNonFiniteFloat(f)) {
+                    byteFailAt(s, start, "finite JSON number")
+                } else {
+                    Ok(VFloat(f))
+                }
+            } else if (!overflow) {
+                byteSetPos(s, dEnd);
+                Ok(VInt(if (neg) intToI64(0) - mag else mag))
+            } else if (neg && ptrSliceFromStr(src, start, dEnd - start) == "-9223372036854775808") {
+                byteSetPos(s, dEnd);
+                Ok(VInt(intToI64(0) - maxI64 - intToI64(1)))
+            } else {
+                byteFailAt(s, start, "64-bit JSON integer")
+            }
+        }
+    }
+}
+
+def parseJsonValueDepth(s: ByteCursor, depth: Int, maxDepth: Int): Result Value ParseFail = {
+    if (depth > maxDepth) {
+        byteFail(s, "JSON nesting depth <= " + intToStr(maxDepth))
+    } else {
+        let b = bytePeek(s);
+        if (b == 123) {
+            parseJsonObject(s, depth + 1, maxDepth)
+        } else if (b == 91) {
+            parseJsonArray(s, depth + 1, maxDepth)
+        } else if (b == 34) {
+            let str = lex(s, quotedString)?;
+            Ok(VStr(str))
+        } else if (b == 116) {
+            eatSymbol(s, "true")?;
+            Ok(VBool(true))
+        } else if (b == 102) {
+            eatSymbol(s, "false")?;
+            Ok(VBool(false))
+        } else if (b == 110) {
+            eatSymbol(s, "null")?;
+            Ok(VNull)
+        } else if (b == 45 || (b >= 48 && b <= 57)) {
+            lex(s, parseJsonNumber)
+        } else {
+            byteFail(s, "JSON value")
+        }
+    }
+}
+
+def parseJsonArray(s: ByteCursor, depth: Int, maxDepth: Int): Result Value ParseFail = {
+    if (depth > maxDepth) {
+        byteFail(s, "JSON nesting depth <= " + intToStr(maxDepth))
+    } else {
+        eatSymbol(s, "[")?;
+        commit(s);
+        if (bytePeek(s) == 93) {
+            eatSymbol(s, "]")?;
+            Ok(VArr(Nil))
+        } else {
+            let acc = cellNew(Nil);
+            let looping = cellNew(true);
+            let failCell: Cell (Option ParseFail) = cellNew(None);
+            while (cellGet(looping)) {
+                match parseJsonValueDepth(s, depth, maxDepth) {
+                    Err(e) -> {
+                        cellSet(failCell, Some(e));
+                        cellSet(looping, false)
+                    },
+                    Ok(item) -> {
+                        cellSet(acc, Cons(item, cellGet(acc)));
+                        let next = bytePeek(s);
+                        if (next == 44) {
+                            let _ = eatSymbol(s, ",");
+                            ()
+                        } else if (next == 93) {
+                            let _ = eatSymbol(s, "]");
+                            cellSet(looping, false)
+                        } else {
+                            match expectSymbol(s, "]", "expected ',' or ']' in JSON array") {
+                                Err(e2) -> cellSet(failCell, Some(e2)),
+                                Ok(_) -> (),
+                            };
+                            cellSet(looping, false)
+                        }
+                    },
+                }
+            };
+            match cellGet(failCell) {
+                Some(e) -> Err(e),
+                None -> Ok(VArr(listRev(cellGet(acc)))),
+            }
+        }
+    }
+}
+
+def parseJsonObject(s: ByteCursor, depth: Int, maxDepth: Int): Result Value ParseFail = {
+    if (depth > maxDepth) {
+        byteFail(s, "JSON nesting depth <= " + intToStr(maxDepth))
+    } else {
+        eatSymbol(s, "{")?;
+        commit(s);
+        if (bytePeek(s) == 125) {
+            eatSymbol(s, "}")?;
+            Ok(VObj(Nil))
+        } else {
+            let acc = cellNew(Nil);
+            let looping = cellNew(true);
+            let failCell: Cell (Option ParseFail) = cellNew(None);
+            while (cellGet(looping)) {
+                match lex(s, quotedString) {
+                    Err(e) -> {
+                        cellSet(failCell, Some(e));
+                        cellSet(looping, false)
+                    },
+                    Ok(key) -> {
+                        match expectSymbol(s, ":", "expected ':' after JSON object key") {
+                            Err(e2) -> {
+                                cellSet(failCell, Some(e2));
+                                cellSet(looping, false)
+                            },
+                            Ok(_) -> match parseJsonValueDepth(s, depth, maxDepth) {
+                                Err(e3) -> {
+                                    cellSet(failCell, Some(e3));
+                                    cellSet(looping, false)
+                                },
+                                Ok(val) -> {
+                                    cellSet(acc, Cons((key, val), cellGet(acc)));
+                                    let next = bytePeek(s);
+                                    if (next == 44) {
+                                        let _ = eatSymbol(s, ",");
+                                        ()
+                                    } else if (next == 125) {
+                                        let _ = eatSymbol(s, "}");
+                                        cellSet(looping, false)
+                                    } else {
+                                        match expectSymbol(s, "}", "expected ',' or '}' in JSON object") {
+                                            Err(e4) -> cellSet(failCell, Some(e4)),
+                                            Ok(_) -> (),
+                                        };
+                                        cellSet(looping, false)
+                                    }
+                                },
+                            },
+                        }
+                    },
+                }
+            };
+            match cellGet(failCell) {
+                Some(e) -> Err(e),
+                None -> Ok(VObj(listRev(cellGet(acc)))),
+            }
+        }
+    }
+}
+
+/// Composable `parsec` `ByteParser` for a single JSON value (max depth `128`), consuming trailing whitespace.
+pub def parseValue(s: ByteCursor): Result Value ParseFail = {
+    skipSpaces(s)?;
+    parseJsonValueDepth(s, 0, 128)
+}
+
+def makeDocParser(maxDepth: Int): ByteParser Value =
+    (s: ByteCursor) -> {
+        skipSpaces(s)?;
+        let v = parseJsonValueDepth(s, 0, maxDepth)?;
+        eof(s)?;
+        Ok(v)
+    }
+
+/// Parse an RFC 8259 JSON document with an explicit `source` name, returning a structured `parsec.ParseError`.
+pub def parseNamed(source: String, input: String): Result Value ParseError =
+    parsecParseNamed(makeDocParser(128), source, input)
+
+/// Parse an RFC 8259 JSON document, returning a structured `parsec.ParseError` on failure.
+pub def parseError(input: String): Result Value ParseError =
+    parsecParse(makeDocParser(128), input)
+
+/// Parse an RFC 8259 JSON document with a custom maximum nesting depth (`maxDepth`).
+pub def parseWithMaxDepth(maxDepth: Int, input: String): Result Value String =
+    match parsecParse(makeDocParser(maxDepth), input) {
+        Ok(v) -> Ok(v),
+        Err(e) -> Err(formatParseError(e)),
+    }
+
+/// Parse an RFC 8259 JSON document string into a `std.codec.Value`.
+pub def parse(input: String): Result Value String =
+    parseWithMaxDepth(128, input)
+
+// ---- JSON serializer ----
+
+verified def hexDigitByte(n: Int): Int =
+    if (n < 10) 48 + n else 87 + n
+
+verified def emitJsonString(b: StringBuf, s: String): Void = {
+    bufPushByte(b, 34);
+    let n = strLen(s);
+    // Fast path: check if any byte needs JSON escaping; if not, bulk memcpy whole string
+    let needsEsc = cellNew(false);
+    let k = cellNew(0);
+    while (cellGet(k) < n && !cellGet(needsEsc))
+        invariant 0 <= cellGet(k) && cellGet(k) <= n
+    {
+        let idx = cellGet(k);
+        let c = strByteAt(s, idx);
+        if (c == 34 || c == 92 || c < 32) cellSet(needsEsc, true) else ();
+        cellSet(k, idx + 1)
+    };
+    if (!cellGet(needsEsc)) {
+        bufPushStr(b, s)
+    } else {
+        let i = cellNew(0);
+        while (cellGet(i) < n)
+            invariant 0 <= cellGet(i) && cellGet(i) <= n
+        {
+            let idx = cellGet(i);
+            let c = strByteAt(s, idx);
+            if (c == 34) bufPushStr(b, "\\\"")
+            else if (c == 92) bufPushStr(b, "\\\\")
+            else if (c == 8) bufPushStr(b, "\\b")
+            else if (c == 12) bufPushStr(b, "\\f")
+            else if (c == 10) bufPushStr(b, "\\n")
+            else if (c == 13) bufPushStr(b, "\\r")
+            else if (c == 9) bufPushStr(b, "\\t")
+            else if (c < 32) {
+                bufPushStr(b, "\\u00");
+                bufPushByte(b, hexDigitByte((c >>> 4) & 15));
+                bufPushByte(b, hexDigitByte(c & 15))
+            } else {
+                bufPushByte(b, c)
+            };
+            cellSet(i, idx + 1)
+        }
+    };
+    bufPushByte(b, 34)
+}
+
+verified def emitIndent(b: StringBuf, spaces: Int): Void = {
+    let i = cellNew(0);
+    while (cellGet(i) < spaces)
+        invariant 0 <= cellGet(i)
+    {
+        let cur = cellGet(i);
+        bufPushByte(b, 32);
+        cellSet(i, cur + 1)
+    }
+}
+
+verified def emitValue(b: StringBuf, v: Value, pretty: Bool, indent: Int): Void = match v {
+    VNull -> bufPushStr(b, "null"),
+    VBool(true) -> bufPushStr(b, "true"),
+    VBool(false) -> bufPushStr(b, "false"),
+    VInt(n) -> bufPushStr(b, i64ToStr(n)),
+    VFloat(f) -> {
+        let expMask = (intToI64(2047)) << 52;
+        if ((floatToBits64(f) & expMask) == expMask) bufPushStr(b, "null")
+        else bufPushStr(b, floatToStr(f))
+    },
+    VStr(s) -> emitJsonString(b, s),
+    VArr(Nil) -> bufPushStr(b, "[]"),
+    VArr(xs) -> {
+        bufPushByte(b, 91);
+        let cur = cellNew(xs);
+        let first = cellNew(true);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(h, t) -> {
+                    if (!cellGet(first)) bufPushByte(b, 44) else ();
+                    cellSet(first, false);
+                    if (pretty) {
+                        bufPushByte(b, 10);
+                        emitIndent(b, indent + 2)
+                    } else ();
+                    emitValue(b, h, pretty, indent + 2);
+                    cellSet(cur, t)
+                },
+                Nil -> (),
+            }
+        };
+        if (pretty) {
+            bufPushByte(b, 10);
+            emitIndent(b, indent)
+        } else ();
+        bufPushByte(b, 93)
+    },
+    VObj(Nil) -> bufPushStr(b, "{}"),
+    VObj(fields) -> {
+        bufPushByte(b, 123);
+        let cur = cellNew(fields);
+        let first = cellNew(true);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((k, val), t) -> {
+                    if (!cellGet(first)) bufPushByte(b, 44) else ();
+                    cellSet(first, false);
+                    if (pretty) {
+                        bufPushByte(b, 10);
+                        emitIndent(b, indent + 2)
+                    } else ();
+                    emitJsonString(b, k);
+                    if (pretty) bufPushStr(b, ": ") else bufPushByte(b, 58);
+                    emitValue(b, val, pretty, indent + 2);
+                    cellSet(cur, t)
+                },
+                Nil -> (),
+            }
+        };
+        if (pretty) {
+            bufPushByte(b, 10);
+            emitIndent(b, indent)
+        } else ();
+        bufPushByte(b, 125)
+    },
+}
+
+/// Serialize a `std.codec.Value` into compact JSON text.
+pub verified def stringify(v: Value): String = {
+    let b = bufNew();
+    emitValue(b, v, false, 0);
+    bufToString(b)
+}
+
+/// Serialize a `std.codec.Value` into indented human-readable JSON text.
+pub verified def stringifyPretty(v: Value): String = {
+    let b = bufNew();
+    emitValue(b, v, true, 0);
+    bufToString(b)
+}
+
+/// Encode `x` via `std.codec.Encode` and serialize to compact JSON text.
+pub verified def toJson(x): forall a. (Encode a) => a -> String =
+    stringify(encode(x))
+
+/// Encode `x` via `std.codec.Encode` and serialize to pretty-printed JSON text.
+pub verified def toJsonPretty(x): forall a. (Encode a) => a -> String =
+    stringifyPretty(encode(x))
+
+/// Parse `raw` as JSON and run typed `std.codec.Decoder` `dec` on the resulting value.
+pub def decodeString(dec: Decoder a, raw: String): Result a DecodeErr =
+    match parse(raw) {
+        Err(msg) -> Err(makeErr("$", msg)),
+        Ok(v) -> run(dec, v),
+    }

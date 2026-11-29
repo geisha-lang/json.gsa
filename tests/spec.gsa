@@ -1,0 +1,191 @@
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.{intToStr, i64ToStr, floatToStr, parseFloat, strContains}
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.codec.{
+    Value, VNull, VBool, VInt, VFloat, VStr, VArr, VObj,
+    DecodeErr, Decoder, Encode, encode, formatErr,
+    object, (:=), (|>),
+    succeed, map, int, str, list, at, req, opt, withDefault, tagged
+}
+use parsec.{parse as parsecParse, parseNamed as parsecParseNamed, formatParseError}
+use json.{
+    parse, parseNamed, parseError, parseWithMaxDepth, parseValue,
+    stringify, stringifyPretty, toJson, toJsonPretty, decodeString
+}
+
+def assertEqStr(name: String, expected: String, actual: String): Void =
+    if (expected == actual) ()
+    else {
+        printLn("FAIL [" + name + "]: expected '" + expected + "', got '" + actual + "'");
+        let _ = 1 / 0;
+        ()
+    }
+
+def assertTrue(name: String, cond: Bool): Void =
+    if (cond) ()
+    else {
+        printLn("FAIL [" + name + "]: expected true");
+        let _ = 1 / 0;
+        ()
+    }
+
+def isErr(r: Result a b): Bool = match r {
+    Err(_) -> true,
+    Ok(_) -> false,
+}
+
+data Player {
+    Player { id: String, name: String, hp: Int, title: Option String },
+}
+
+data Action {
+    Move(String),
+    Rest,
+}
+
+instance Encode Player {
+    def encode(p) = object([
+        "id" := p.id,
+        "name" := p.name,
+        "hp" := p.hp,
+        "title" := p.title,
+    ])
+}
+
+def decodePlayer(): Decoder Player =
+    succeed((id) -> (name) -> (hp) -> (title) -> Player {
+        id: id, name: name, hp: hp, title: title
+    })
+    |> req("id", str)
+    |> req("name", str)
+    |> withDefault("hp", int, 100)
+    |> opt("title", str)
+
+def decodeAction(): Decoder Action =
+    tagged("type", [
+        ("move", map((d) -> Move(d), at("dir", str))),
+        ("rest", succeed(Rest)),
+    ])
+
+def main(): Void = {
+    // 1. Primitives & empty containers
+    assertEqStr("null", "null", match parse("null") { Ok(v) -> stringify(v), Err(e) -> e });
+    assertEqStr("true", "true", match parse(" true ") { Ok(v) -> stringify(v), Err(e) -> e });
+    assertEqStr("false", "false", match parse("false") { Ok(v) -> stringify(v), Err(e) -> e });
+    assertEqStr("empty_arr", "[]", match parse(" [ ] ") { Ok(v) -> stringify(v), Err(e) -> e });
+    assertEqStr("empty_obj", "{}", match parse(" { } ") { Ok(v) -> stringify(v), Err(e) -> e });
+
+    // 2. Strings: SIMD >64B fast path, escapes, UTF-16 surrogate pairs
+    let longStr = "abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_simd_fast_path";
+    assertEqStr("long_str", longStr, match parse("\"" + longStr + "\"") { Ok(VStr(s)) -> s, _ -> "bad" });
+    assertEqStr("surrogate_pair", "4:240", match parse("\"\\uD83D\\uDE80\"") {
+        Ok(VStr(s)) -> intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)),
+        _ -> "bad",
+    });
+    assertEqStr("escapes_rt", "\"a\\nb\\tc\\\"\\\\\"", match parse("\"a\\nb\\tc\\\"\\\\\"") {
+        Ok(v) -> stringify(v),
+        Err(e) -> e,
+    });
+
+    // 3. Numbers: Int64 boundaries, lossless float round-trip, NaN/Inf serialization, strict rejections
+    assertEqStr("i64_min", "-9223372036854775808", match parse("-9223372036854775808") {
+        Ok(VInt(n)) -> i64ToStr(n),
+        _ -> "bad",
+    });
+    assertEqStr("i64_max", "9223372036854775807", match parse("9223372036854775807") {
+        Ok(VInt(n)) -> i64ToStr(n),
+        _ -> "bad",
+    });
+    assertTrue("i64_overflow", isErr(parse("18446744073709551616")));
+    assertTrue("i64_overflow_pos", isErr(parse("9223372036854775808")));
+    assertTrue("i64_overflow_neg", isErr(parse("-9223372036854775809")));
+    assertTrue("leading_zero", isErr(parse("01")));
+    assertTrue("neg_leading_zero", isErr(parse("-01")));
+    assertTrue("leading_plus", isErr(parse("+1")));
+    assertTrue("trailing_dot", isErr(parse("1.")));
+    assertTrue("bad_exp", isErr(parse("1e")));
+    assertTrue("float_overflow", isErr(parse("1e500")));
+
+    let tiny = 0.0000001;
+    let huge = 1234567890123.5;
+    assertTrue("rt_tiny", match parse(stringify(VFloat(tiny))) {
+        Ok(VFloat(x)) -> floatToBits64(x) == floatToBits64(tiny),
+        _ -> false,
+    });
+    assertTrue("rt_huge", match parse(stringify(VFloat(huge))) {
+        Ok(VFloat(x)) -> floatToBits64(x) == floatToBits64(huge),
+        _ -> false,
+    });
+    let nanVal = mathSqrt(-1.0);
+    assertEqStr("nan_to_null", "null", stringify(VFloat(nanVal)));
+    assertEqStr("inf_to_null", "null", stringify(VFloat(1.0 / 0.0)));
+
+    // 4. Nested objects, arrays, pretty printing, and strict syntax rejections
+    let sample = "{\"name\":\"geisha\",\"ver\":2,\"ok\":true,\"none\":null,\"arr\":[1,2.5,\"hi\\n\"]}";
+    assertEqStr("roundtrip_nested", sample, match parse(sample) {
+        Ok(v) -> stringify(v),
+        Err(e) -> e,
+    });
+    let pretty = match parse("{\"a\":[1,2]}") {
+        Ok(v) -> stringifyPretty(v),
+        Err(e) -> e,
+    };
+    assertTrue("pretty_has_nl", strContains(pretty, "\n  \"a\": [\n"));
+    assertTrue("trailing_comma_arr", isErr(parse("[1, 2,]")));
+    assertTrue("trailing_comma_obj", isErr(parse("{\"a\": 1,}")));
+    assertTrue("trailing_garbage", isErr(parse("123 abc")));
+    assertTrue("ctrl_char_in_str", isErr(parse("\"a\nb\"")));
+    assertTrue("missing_colon", isErr(parse("{\"a\" 1}")));
+
+    // 5. Nesting depth limit
+    let b = bufNew();
+    let i = cellNew(0);
+    while (cellGet(i) < 130) {
+        bufPushStr(b, "[");
+        cellSet(i, cellGet(i) + 1)
+    };
+    let j = cellNew(0);
+    while (cellGet(j) < 130) {
+        bufPushStr(b, "]");
+        cellSet(j, cellGet(j) + 1)
+    };
+    assertTrue("depth_128_rejects_130", isErr(parse(bufToString(b))));
+    assertTrue("depth_256_accepts_130", match parseWithMaxDepth(256, bufToString(b)) { Ok(_) -> true, Err(_) -> false });
+
+    // 6. `std.codec` pipeline & error path
+    let p = Player { id: "p1", name: "Linghu", hp: 85, title: Some("Swordsman") };
+    let raw = toJson(p);
+    let rt = match decodeString(decodePlayer(), raw) {
+        Ok(p2) -> p2.id + ":" + p2.name + ":" + intToStr(p2.hp) + ":" + match p2.title { Some(t) -> t, None -> "-" },
+        Err(e) -> "ERR:" + formatErr(e),
+    };
+    assertEqStr("codec_player", "p1:Linghu:85:Swordsman", rt);
+    assertEqStr("codec_defaults", "Ali:100", match decodeString(decodePlayer(), "{\"id\":\"p2\",\"name\":\"\\u0041li\"}") {
+        Ok(p2) -> p2.name + ":" + intToStr(p2.hp),
+        Err(e) -> "ERR:" + formatErr(e),
+    });
+    assertEqStr("codec_tagged", "move:north", match decodeString(decodeAction(), "{\"type\":\"move\",\"dir\":\"north\"}") {
+        Ok(Move(d)) -> "move:" + d,
+        _ -> "bad",
+    });
+    assertEqStr("codec_err_path", "$.items[1]", match decodeString(at("items", list(int)), "{\"items\":[1,\"oops\",3]}") {
+        Ok(_) -> "unexpected-ok",
+        Err(e) -> e.path,
+    });
+
+    // 7. Parsec diagnostic formatting & `parseValue` composability
+    let diagRes = match parseNamed("cfg.json", "{\n  \"a\": [1, ]\n}") {
+        Ok(_) -> "unexpected-ok",
+        Err(e) -> formatParseError(e),
+    };
+    assertTrue("parsec_diag_file_line", strContains(diagRes, "cfg.json:2:"));
+
+    let embedded = match parsecParse(parseValue, "  {\"k\":42}") {
+        Ok(v) -> stringify(v),
+        Err(e) -> formatParseError(e),
+    };
+    assertEqStr("parsec_composable", "{\"k\":42}", embedded);
+
+    printLn("PASS [json]: all specs verified")
+}

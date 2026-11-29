@@ -1,0 +1,45 @@
+use std.result.{Ok, Err}
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.str.intToStr
+use std.bench.{bench, blackBox}
+use json.{parse, stringify}
+
+def buildLargeJson(nObjs: Int): String = {
+    let b = bufNew();
+    bufPushStr(b, "[");
+    let i = cellNew(0);
+    while (cellGet(i) < nObjs) {
+        let idx = cellGet(i);
+        if (idx > 0) bufPushStr(b, ",") else ();
+        bufPushStr(b, "{\"id\":");
+        bufPushStr(b, intToStr(idx));
+        bufPushStr(b, ",\"name\":\"item_");
+        bufPushStr(b, intToStr(idx));
+        bufPushStr(b, "\",\"score\":");
+        bufPushStr(b, intToStr(idx % 100));
+        bufPushStr(b, ".25,\"active\":true}");
+        cellSet(i, idx + 1)
+    };
+    bufPushStr(b, "]");
+    bufToString(b)
+}
+
+def main(): Void = {
+    let payload = buildLargeJson(200);
+    let _ = bench("json parse 200 objects", () -> {
+        match parse(payload) {
+            Ok(v) -> { let _ = blackBox(v); () },
+            Err(_) -> (),
+        }
+    });
+    match parse(payload) {
+        Ok(v) -> {
+            let _ = bench("json stringify 200 objects", () -> {
+                let _ = blackBox(stringify(v));
+                ()
+            });
+            ()
+        },
+        Err(_) -> (),
+    }
+}

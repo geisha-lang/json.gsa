@@ -1,0 +1,7 @@
+build/
+geisha.local.toml
+*.ll
+*.o
+*.wasm
+*.mjs
+*.d.ts
