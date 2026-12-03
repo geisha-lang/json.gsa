@@ -1,4 +1,4 @@
-/// Pure-Geisha RFC 8259 JSON parser and serializer (`json`), built on `parsec` and `std.codec`.
+/// Pure-Sidra RFC 8259 JSON parser and serializer (`json`), built on `parsec` and `std.codec`.
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}

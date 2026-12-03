@@ -122,7 +122,7 @@ def main(): Void = {
     assertEqStr("inf_to_null", "null", stringify(VFloat(1.0 / 0.0)));
 
     // 4. Nested objects, arrays, pretty printing, and strict syntax rejections
-    let sample = "{\"name\":\"geisha\",\"ver\":2,\"ok\":true,\"none\":null,\"arr\":[1,2.5,\"hi\\n\"]}";
+    let sample = "{\"name\":\"sidra\",\"ver\":2,\"ok\":true,\"none\":null,\"arr\":[1,2.5,\"hi\\n\"]}";
     assertEqStr("roundtrip_nested", sample, match parse(sample) {
         Ok(v) -> stringify(v),
         Err(e) -> e,
